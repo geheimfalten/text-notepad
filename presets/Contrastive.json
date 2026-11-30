@@ -1,0 +1,7 @@
+{
+  "do_sample": false,
+  "penalty_alpha": 0.6,
+  "top_k": 4,
+  "temperature": 1.0,
+  "top_p": 1.0
+}

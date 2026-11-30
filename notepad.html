@@ -28,7 +28,14 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#111;fo
 button.primary:hover{background:var(--accent2)}
 button:disabled{opacity:.45;cursor:default}
 .info{color:var(--muted);font-size:12px;margin-left:auto}
-#right{width:370px;border-left:1px solid var(--border);background:var(--panel);overflow-y:auto;padding:12px}
+details.grp{border:1px solid var(--border);border-radius:8px;margin:0 0 10px;padding:4px 10px}
+details.grp summary{cursor:pointer;color:var(--muted);font-size:12.5px;padding:4px 0;user-select:none}
+details.grp[open] summary{color:var(--text);margin-bottom:2px}
+.tip{grid-column:1/3;font-size:11px;color:var(--muted);display:none}
+#right.tips .tip{display:block}
+.txt{margin:6px 0}.txt label{display:block;font-size:12.5px;margin-bottom:2px}
+.txt textarea{width:100%;resize:vertical}
+#right{width:400px;border-left:1px solid var(--border);background:var(--panel);overflow-y:auto;padding:12px}
 .tabs{display:flex;gap:4px;margin-bottom:10px}
 .tabs button{flex:1;padding:6px}
 .tabs button.act{border-color:var(--accent);color:var(--accent)}
@@ -87,21 +94,10 @@ Factual answer:</textarea>
           <select id="preset" style="flex:1"></select>
           <button id="savePreset" title="Save current parameters as preset">Save</button>
         </div>
+        <div class="chk"><input type="checkbox" id="showTips" onchange="$('#right').classList.toggle('tips', this.checked)"><label for="showTips">Show descriptions</label></div>
       </fieldset>
-      <fieldset id="sliders"><legend>Sampling</legend></fieldset>
-      <fieldset>
-        <legend>Other</legend>
-        <div id="sliders2"></div>
-        <div class="chk"><input type="checkbox" id="do_sample" checked><label for="do_sample">do_sample</label></div>
-        <div class="chk"><input type="checkbox" id="ban_eos"><label for="ban_eos">Ban the EOS token (forces long output)</label></div>
-        <div class="chk"><input type="checkbox" id="add_bos"><label for="add_bos">Add BOS token / special tokens</label></div>
-        <div class="chk"><input type="checkbox" id="early_stopping"><label for="early_stopping">early_stopping (beam search)</label></div>
-        <div style="margin-top:8px">
-          <label class="hint" for="stopping">Custom stopping strings (comma separated, \n allowed)</label>
-          <input type="text" id="stopping" placeholder='e.g. \nQuestion:, ###'>
-        </div>
-        <div class="p"><label for="seed">Seed (-1 = random)</label><input type="number" id="seed" value="-1"></div>
-      </fieldset>
+      <div id="paramGroups"></div>
+      <div class="row"><button id="resetParams" title="Reset every parameter to its default">Reset to defaults</button></div>
     </div>
 
     <div class="tab" id="t-model">
@@ -131,50 +127,115 @@ Factual answer:</textarea>
 
 <script>
 const $ = s => document.querySelector(s);
-const SLIDERS = [
-  ["max_new_tokens", 1, 2048, 1, 200],
-  ["temperature", 0.01, 2, 0.01, 0.7],
-  ["top_p", 0, 1, 0.01, 0.9],
-  ["top_k", 0, 200, 1, 40],
-  ["typical_p", 0, 1, 0.01, 1],
-  ["repetition_penalty", 1, 2, 0.01, 1.15],
+// Parameter spec (2023 webui set). n = slider [min,max,step], b = checkbox, t = text, a = textarea
+const GROUPS = [
+  ["Sampling", true, [
+    ["max_new_tokens", "n", 200, [1, 4096, 1], "Maximum number of tokens to generate."],
+    ["temperature", "n", 0.7, [0.01, 5, 0.01], "Randomness. Lower = more predictable."],
+    ["top_p", "n", 0.9, [0, 1, 0.01], "Keep the smallest set of tokens whose probabilities add up to this. 1 = off."],
+    ["top_k", "n", 20, [0, 200, 1], "Keep only the k most likely tokens. 0 = off."],
+    ["typical_p", "n", 1, [0, 1, 0.01], "Locally typical sampling: keep tokens whose surprise is close to the average. 1 = off."],
+    ["epsilon_cutoff", "n", 0, [0, 9, 0.01], "Drop tokens below this probability, in units of 1e-4. 3 is a good value. 0 = off."],
+    ["eta_cutoff", "n", 0, [0, 20, 0.01], "Like epsilon, but the cutoff adapts to the distribution's entropy. Units of 1e-4. 0 = off."],
+    ["tfs", "n", 1, [0, 1, 0.01], "Tail free sampling: cut the flat tail of the distribution. 1 = off."],
+    ["top_a", "n", 0, [0, 1, 0.01], "Drop tokens with probability < top_a × (max probability)². 0 = off."],
+  ]],
+  ["Repetition", true, [
+    ["repetition_penalty", "n", 1.15, [1, 1.5, 0.01], "Penalise tokens that already appear. 1 = off."],
+    ["repetition_penalty_range", "n", 0, [0, 4096, 1], "Only penalise the last N tokens. 0 = the whole context."],
+    ["encoder_repetition_penalty", "n", 1, [0.8, 1.5, 0.01], "'Hallucinations filter': >1 favours tokens from the prompt, <1 avoids them."],
+    ["no_repeat_ngram_size", "n", 0, [0, 20, 1], "Never repeat an n-gram of this size. 0 = off."],
+    ["min_length", "n", 0, [0, 2000, 1], "Don't allow EOS before this many new tokens."],
+  ]],
+  ["Classifier-free guidance", false, [
+    ["guidance_scale", "n", 1, [-0.5, 2.5, 0.05], "CFG strength. 1 = off; 1.5 is a good value. Doubles the compute."],
+    ["negative_prompt", "a", "", null, "Text the output should move away from (with guidance_scale > 1)."],
+  ]],
+  ["Mirostat", false, [
+    ["mirostat_mode", "n", 0, [0, 2, 1], "0 = off, 1 or 2 = Mirostat v2 (v1 only existed in llama.cpp). Turns off the other samplers except temperature."],
+    ["mirostat_tau", "n", 5, [0, 10, 0.01], "Target surprise (perplexity) of the text."],
+    ["mirostat_eta", "n", 0.1, [0, 1, 0.01], "How fast mirostat adapts."],
+  ]],
+  ["Contrastive search", false, [
+    ["penalty_alpha", "n", 0, [0, 5, 0.05], "> 0 turns on contrastive search (uses top_k as candidates; 0.6 and top_k 4 are good values). Turns off sampling."],
+  ]],
+  ["Beam search", false, [
+    ["num_beams", "n", 1, [1, 20, 1], "Number of beams. > 1 = beam search (no streaming)."],
+    ["length_penalty", "n", 1, [-5, 5, 0.1], "> 0 favours longer beams, < 0 shorter ones."],
+    ["early_stopping", "b", false, null, "Stop beam search as soon as num_beams complete candidates exist."],
+  ]],
+  ["Other", true, [
+    ["truncation_length", "n", 2048, [64, 8192, 64], "Cut the prompt to this many tokens (minus max_new_tokens). Also limited by the model's context."],
+    ["seed", "i", -1, null, "-1 = random."],
+    ["stopping_strings", "t", "", null, "Custom stopping strings, comma separated. \\n is allowed, e.g.  \\nQuestion:, ###"],
+    ["custom_token_bans", "t", "", null, "Token ids that may never be generated, comma separated."],
+    ["do_sample", "b", true, null, "Off = greedy decoding."],
+    ["auto_max_new_tokens", "b", false, null, "Make max_new_tokens fill the rest of the context."],
+    ["ban_eos", "b", false, null, "Ban the EOS token (forces the model to never end the text)."],
+    ["add_bos", "b", false, null, "Add the BOS token / special tokens at the start of the prompt."],
+    ["skip_special_tokens", "b", true, null, "Hide special tokens in the output."],
+  ]],
 ];
-const SLIDERS2 = [
-  ["no_repeat_ngram_size", 0, 20, 1, 0],
-  ["min_length", 0, 1000, 1, 0],
-  ["num_beams", 1, 10, 1, 1],
-  ["length_penalty", -5, 5, 0.1, 1],
-  ["truncation_length", 64, 8192, 64, 2048],
-];
-function mkSlider(host, [k, mn, mx, st, v]) {
-  const d = document.createElement("div"); d.className = "p";
-  d.innerHTML = `<label for="${k}">${k}</label><input type="number" id="${k}" min="${mn}" max="${mx}" step="${st}" value="${v}">
-                 <input type="range" id="${k}_r" min="${mn}" max="${mx}" step="${st}" value="${v}" aria-label="${k}">`;
-  host.appendChild(d);
-  const n = d.querySelector("input[type=number]"), r = d.querySelector("input[type=range]");
-  r.oninput = () => n.value = r.value; n.oninput = () => r.value = n.value;
+const SPEC = GROUPS.flatMap(g => g[2]);
+const DEFAULTS = Object.fromEntries(SPEC.map(s => [s[0], s[2]]));
+const esc = s => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+
+for (const [title, open, items] of GROUPS) {
+  const det = document.createElement("details"); det.className = "grp"; det.open = open;
+  det.innerHTML = `<summary>${title}</summary>`;
+  for (const [k, type, def, rng, tip] of items) {
+    const d = document.createElement("div"); d.title = tip;
+    if (type === "n") {
+      d.className = "p";
+      d.innerHTML = `<label for="${k}">${k}</label><input type="number" id="${k}" min="${rng[0]}" max="${rng[1]}" step="${rng[2]}" value="${def}">
+                     <input type="range" id="${k}_r" min="${rng[0]}" max="${rng[1]}" step="${rng[2]}" value="${def}" aria-label="${k}">`;
+      const [n, r] = d.querySelectorAll("input");
+      r.oninput = () => n.value = r.value; n.oninput = () => r.value = n.value;
+    } else if (type === "i") {
+      d.className = "p"; d.innerHTML = `<label for="${k}">${k}</label><input type="number" id="${k}" value="${def}">`;
+    } else if (type === "b") {
+      d.className = "chk"; d.innerHTML = `<input type="checkbox" id="${k}" ${def ? "checked" : ""}><label for="${k}">${k}</label>`;
+    } else {
+      d.className = "txt";
+      d.innerHTML = `<label for="${k}">${k}</label>` + (type === "a"
+        ? `<textarea class="small" id="${k}" rows="3"></textarea>` : `<input type="text" id="${k}">`);
+    }
+    d.insertAdjacentHTML("beforeend", `<div class="tip">${esc(tip)}</div>`);
+    det.appendChild(d);
+  }
+  $("#paramGroups").appendChild(det);
 }
-SLIDERS.forEach(s => mkSlider($("#sliders"), s));
-SLIDERS2.forEach(s => mkSlider($("#sliders2"), s));
-const NUM_KEYS = [...SLIDERS, ...SLIDERS2].map(s => s[0]);
-const BOOL_KEYS = ["do_sample", "ban_eos", "add_bos", "early_stopping"];
 
 function getParams() {
   const p = {};
-  NUM_KEYS.forEach(k => p[k] = parseFloat($("#" + k).value));
-  BOOL_KEYS.forEach(k => p[k] = $("#" + k).checked);
-  p.seed = parseInt($("#seed").value || "-1");
-  p.stopping_strings = $("#stopping").value.split(",").map(s => s.trim()).filter(Boolean);
+  for (const [k, type] of SPEC) {
+    const el = $("#" + k);
+    if (type === "b") p[k] = el.checked;
+    else if (type === "n" || type === "i") p[k] = parseFloat(el.value);
+    else p[k] = el.value;
+  }
+  p.stopping_strings = p.stopping_strings.split(",").map(s => s.trim()).filter(Boolean);
   return p;
 }
-function setParams(p) {
-  for (const [k, v] of Object.entries(p)) {
-    if (NUM_KEYS.includes(k)) { $("#" + k).value = v; $("#" + k + "_r").value = v; }
-    else if (BOOL_KEYS.includes(k)) $("#" + k).checked = !!v;
-    else if (k === "seed") $("#seed").value = v;
-    else if (k === "stopping_strings") $("#stopping").value = v.join(", ");
+function setParams(p, reset = true) {
+  const all = reset ? {...DEFAULTS, ...p} : p;
+  for (const [k, type] of SPEC) {
+    if (!(k in all)) continue;
+    let v = all[k];
+    if (k === "stopping_strings" && Array.isArray(v)) v = v.join(", ");
+    const el = $("#" + k);
+    if (type === "b") el.checked = !!v;
+    else { el.value = v; const r = $("#" + k + "_r"); if (r) r.value = v; }
   }
 }
+// only what differs from the defaults goes into a preset
+function presetParams() {
+  const p = getParams(), out = {};
+  for (const [k, v] of Object.entries(p))
+    if (!["seed", "stopping_strings", "negative_prompt", "custom_token_bans"].includes(k) && v !== DEFAULTS[k]) out[k] = v;
+  return out;
+}
+$("#resetParams").onclick = () => setParams({});
 
 // tabs
 document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
@@ -224,8 +285,7 @@ $("#refreshBtn").onclick = () => refresh(true);
 $("#preset").onchange = async () => setParams(await api("/api/preset/" + encodeURIComponent($("#preset").value)));
 $("#savePreset").onclick = async () => {
   const name = prompt("Preset name:", $("#preset").value); if (!name) return;
-  const p = getParams(); delete p.seed; delete p.stopping_strings;
-  await api("/api/preset/save", {name, params: p}); await refresh(true);
+  await api("/api/preset/save", {name, params: presetParams()}); await refresh(true);
   const ps = $("#preset"); if (![...ps.options].some(o => o.value === name)) ps.add(new Option(name)); ps.value = name;
 };
 

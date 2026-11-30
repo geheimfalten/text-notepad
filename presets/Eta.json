@@ -1,0 +1,7 @@
+{
+  "temperature": 0.9,
+  "top_k": 0,
+  "top_p": 1.0,
+  "eta_cutoff": 10,
+  "repetition_penalty": 1.1
+}

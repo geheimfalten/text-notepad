@@ -14,21 +14,26 @@ from pathlib import Path
 import torch
 from transformers import (AutoModelForCausalLM, AutoTokenizer, StoppingCriteria,
                           StoppingCriteriaList, TextIteratorStreamer)
+from transformers.generation.logits_process import (
+    EpsilonLogitsWarper, EtaLogitsWarper, LogitsProcessor, LogitsProcessorList, TemperatureLogitsWarper,
+    TopKLogitsWarper, TopPLogitsWarper, TypicalLogitsWarper)
 
 ROOT = Path(__file__).resolve().parent
 MODELS_DIR, LORAS_DIR, PRESETS_DIR = ROOT / "models", ROOT / "loras", ROOT / "presets"
 for d in (MODELS_DIR, LORAS_DIR, PRESETS_DIR):
     d.mkdir(exist_ok=True)
 
+# Presets only list what differs from the UI defaults; everything else resets to default.
 DEFAULT_PRESETS = {
-    "Default":  dict(do_sample=True, temperature=0.7, top_p=0.9, top_k=40, typical_p=1.0, repetition_penalty=1.15,
-                     no_repeat_ngram_size=0, min_length=0, num_beams=1, length_penalty=1.0),
-    "Creative": dict(do_sample=True, temperature=1.0, top_p=0.95, top_k=0, typical_p=1.0, repetition_penalty=1.1,
-                     no_repeat_ngram_size=0, min_length=0, num_beams=1, length_penalty=1.0),
-    "Precise":  dict(do_sample=True, temperature=0.3, top_p=0.5, top_k=20, typical_p=1.0, repetition_penalty=1.2,
-                     no_repeat_ngram_size=0, min_length=0, num_beams=1, length_penalty=1.0),
-    "Greedy":   dict(do_sample=False, temperature=1.0, top_p=1.0, top_k=0, typical_p=1.0, repetition_penalty=1.0,
-                     no_repeat_ngram_size=0, min_length=0, num_beams=1, length_penalty=1.0),
+    "Default":     dict(temperature=0.7, top_p=0.9, top_k=20, repetition_penalty=1.15),
+    "Creative":    dict(temperature=1.0, top_p=0.95, top_k=0, repetition_penalty=1.1),
+    "Precise":     dict(temperature=0.3, top_p=0.5, top_k=20, repetition_penalty=1.2),
+    "Greedy":      dict(do_sample=False, top_k=0, top_p=1.0, temperature=1.0),
+    "Typical":     dict(temperature=0.8, top_k=0, top_p=1.0, typical_p=0.2, repetition_penalty=1.1),
+    "Eta":         dict(temperature=0.9, top_k=0, top_p=1.0, eta_cutoff=10, repetition_penalty=1.1),
+    "TFS + Top-A": dict(temperature=0.7, top_k=0, top_p=1.0, tfs=0.95, top_a=0.2, repetition_penalty=1.15),
+    "Mirostat":    dict(temperature=1.0, mirostat_mode=2, mirostat_tau=5.0, mirostat_eta=0.1, repetition_penalty=1.1),
+    "Contrastive": dict(do_sample=False, penalty_alpha=0.6, top_k=4, temperature=1.0, top_p=1.0),
 }
 for name, p in DEFAULT_PRESETS.items():
     f = PRESETS_DIR / f"{name}.json"
@@ -130,27 +135,148 @@ class StopOnFlag(StoppingCriteria):
         return S.stop.is_set()
 
 
+NEG_INF = -float("inf")
+
+
+class RepetitionPenaltyRange(LogitsProcessor):
+    """repetition_penalty applied only to the last `rng` tokens (0 = whole context)."""
+    def __init__(self, penalty, rng):
+        self.penalty, self.rng = penalty, rng
+
+    def __call__(self, input_ids, scores):
+        ids = input_ids[:, -self.rng:] if self.rng > 0 else input_ids
+        s = torch.gather(scores, 1, ids)
+        s = torch.where(s < 0, s * self.penalty, s / self.penalty)
+        return scores.scatter(1, ids, s)
+
+
+class TailFree(LogitsProcessor):
+    """Tail free sampling: cut where the 2nd derivative of the sorted probs flattens out."""
+    def __init__(self, z, keep=1):
+        self.z, self.keep = z, keep
+
+    def __call__(self, input_ids, scores):
+        sorted_logits, idx = torch.sort(scores, descending=True)
+        d2 = sorted_logits.softmax(-1).diff().diff().abs()
+        cdf = (d2 / d2.sum(-1, keepdim=True)).cumsum(-1)
+        rm = cdf > self.z
+        b = scores.shape[0]
+        rm = torch.cat((torch.zeros(b, 1, dtype=torch.bool, device=scores.device), rm,
+                        torch.ones(b, 1, dtype=torch.bool, device=scores.device)), -1)
+        rm[:, :self.keep] = False
+        return scores.masked_fill(rm.scatter(1, idx, rm), NEG_INF)
+
+
+class TopA(LogitsProcessor):
+    """Drop tokens with prob < top_a * max_prob^2."""
+    def __init__(self, a):
+        self.a = a
+
+    def __call__(self, input_ids, scores):
+        probs = scores.softmax(-1)
+        pmax = probs.max(-1, keepdim=True).values
+        return scores.masked_fill(probs < pmax.pow(2) * self.a, NEG_INF)
+
+
+class Mirostat2(LogitsProcessor):
+    """Mirostat v2: samples itself, keeps only the chosen token, adapts mu toward target surprise tau."""
+    def __init__(self, tau, eta):
+        self.tau, self.eta, self.mu = tau, eta, 2 * tau
+
+    def __call__(self, input_ids, scores):
+        out = torch.full_like(scores, NEG_INF)
+        for b in range(scores.shape[0]):
+            sl, idx = torch.sort(scores[b], descending=True)
+            surprise = -torch.log2(sl.softmax(-1))
+            k = int((surprise <= self.mu).sum())          # tokens below current surprise ceiling
+            sl, idx = sl[:max(k, 1)], idx[:max(k, 1)]
+            p = sl.softmax(-1)
+            i = torch.multinomial(p, 1)
+            self.mu -= self.eta * (float(-torch.log2(p[i])) - self.tau)
+            out[b, idx[i]] = 0.0
+        return out
+
+
+def f(p, k, d):
+    try:
+        return float(p.get(k, d))
+    except (TypeError, ValueError):
+        return d
+
+
 def build_gen_kwargs(p, tok):
-    g = dict(max_new_tokens=int(p.get("max_new_tokens", 200)),
-             do_sample=bool(p.get("do_sample", True)),
-             repetition_penalty=float(p.get("repetition_penalty", 1.0)),
-             num_beams=int(p.get("num_beams", 1)),
-             pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id)
-    if g["do_sample"]:
-        g.update(temperature=max(float(p.get("temperature", 1.0)), 1e-4),
-                 top_p=float(p.get("top_p", 1.0)),
-                 top_k=int(p.get("top_k", 0)),
-                 typical_p=float(p.get("typical_p", 1.0)))
-    if int(p.get("no_repeat_ngram_size", 0)) > 0:
-        g["no_repeat_ngram_size"] = int(p["no_repeat_ngram_size"])
-    if int(p.get("min_length", 0)) > 0:
-        g["min_new_tokens"] = int(p["min_length"])
-    if g["num_beams"] > 1:
-        g["length_penalty"] = float(p.get("length_penalty", 1.0))
-        g["early_stopping"] = bool(p.get("early_stopping", False))
+    """Returns (generate kwargs, our ordered logits processors).
+    HF's own warpers are neutralised so the sampler order is ours (2023 webui order):
+    rep. penalty -> [CFG] -> temperature -> top_k -> top_p -> typical -> epsilon -> eta -> tfs -> top_a
+    or with mirostat: rep. penalty -> temperature -> mirostat."""
+    procs = LogitsProcessorList()
+    g = dict(do_sample=bool(p.get("do_sample", True)), num_beams=int(f(p, "num_beams", 1)),
+             pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+             # neutralise model/generation_config defaults; we apply these ourselves
+             temperature=1.0, top_k=0, top_p=1.0, typical_p=1.0, epsilon_cutoff=0.0, eta_cutoff=0.0,
+             repetition_penalty=1.0)
+
+    rp = f(p, "repetition_penalty", 1.0)
+    if rp != 1.0:
+        procs.append(RepetitionPenaltyRange(rp, int(f(p, "repetition_penalty_range", 0))))
+    if f(p, "encoder_repetition_penalty", 1.0) != 1.0:
+        g["encoder_repetition_penalty"] = f(p, "encoder_repetition_penalty", 1.0)
+    if int(f(p, "no_repeat_ngram_size", 0)) > 0:
+        g["no_repeat_ngram_size"] = int(f(p, "no_repeat_ngram_size", 0))
+    if int(f(p, "min_length", 0)) > 0:
+        g["min_new_tokens"] = int(f(p, "min_length", 0))
+
+    gs = f(p, "guidance_scale", 1.0)
+    if gs != 1.0:   # classifier-free guidance (HF runs it before our processors)
+        g["guidance_scale"] = gs
+        neg = p.get("negative_prompt", "")
+        if neg:
+            nid = tok(neg, return_tensors="pt", add_special_tokens=False).input_ids.to(DEVICE)
+            g["negative_prompt_ids"], g["negative_prompt_attention_mask"] = nid, torch.ones_like(nid)
+
+    bans = []
     if p.get("ban_eos") and tok.eos_token_id is not None:
-        g["suppress_tokens"] = [tok.eos_token_id]
-    return g
+        bans.append(tok.eos_token_id)
+    for t in str(p.get("custom_token_bans", "")).replace(" ", "").split(","):
+        if t.isdigit():
+            bans.append(int(t))
+    if bans:
+        g["suppress_tokens"] = bans
+
+    pa = f(p, "penalty_alpha", 0.0)
+    if pa > 0:   # contrastive search lives in a hub repo in transformers >= 4.56
+        g.update(penalty_alpha=pa, top_k=max(int(f(p, "top_k", 4)), 2), do_sample=False,
+                 custom_generate="transformers-community/contrastive-search", trust_remote_code=True)
+        return g, procs
+
+    if g["num_beams"] > 1:
+        g["length_penalty"] = f(p, "length_penalty", 1.0)
+        g["early_stopping"] = bool(p.get("early_stopping", False))
+
+    temp = f(p, "temperature", 1.0)
+    if int(f(p, "mirostat_mode", 0)) > 0:
+        if temp > 0 and temp != 1.0:
+            procs.append(TemperatureLogitsWarper(temp))
+        procs.append(Mirostat2(f(p, "mirostat_tau", 5.0), f(p, "mirostat_eta", 0.1)))
+        g["do_sample"] = True
+    elif g["do_sample"]:
+        if temp != 1.0:
+            procs.append(TemperatureLogitsWarper(max(temp, 1e-4)))
+        if int(f(p, "top_k", 0)) > 0:
+            procs.append(TopKLogitsWarper(int(f(p, "top_k", 0))))
+        if f(p, "top_p", 1.0) < 1.0:
+            procs.append(TopPLogitsWarper(f(p, "top_p", 1.0)))
+        if f(p, "typical_p", 1.0) < 1.0:
+            procs.append(TypicalLogitsWarper(f(p, "typical_p", 1.0)))
+        if f(p, "epsilon_cutoff", 0.0) > 0:     # UI value is in units of 1e-4, like the 2023 webui
+            procs.append(EpsilonLogitsWarper(f(p, "epsilon_cutoff", 0.0) * 1e-4))
+        if f(p, "eta_cutoff", 0.0) > 0:
+            procs.append(EtaLogitsWarper(f(p, "eta_cutoff", 0.0) * 1e-4, device=DEVICE))
+        if f(p, "tfs", 1.0) < 1.0:
+            procs.append(TailFree(f(p, "tfs", 1.0)))
+        if f(p, "top_a", 0.0) > 0:
+            procs.append(TopA(f(p, "top_a", 0.0)))
+    return g, procs
 
 
 def generate_stream(prompt, p):
@@ -164,27 +290,33 @@ def generate_stream(prompt, p):
     trunc = int(p.get("truncation_length", 2048))
     max_new = int(p.get("max_new_tokens", 200))
     ctx = getattr(model.config, "n_positions", None) or getattr(model.config, "max_position_embeddings", None) or trunc
-    keep = max(1, min(trunc, ctx) - max_new)
+    limit = min(trunc, ctx)
+    keep = max(1, limit - max_new)
     if ids.shape[1] > keep:
         ids = ids[:, -keep:]
+    if p.get("auto_max_new_tokens"):          # fill the rest of the context
+        max_new = max(1, limit - ids.shape[1])
     ids = ids.to(DEVICE)
 
     stops = [s.encode().decode("unicode_escape") for s in p.get("stopping_strings", []) if s]
+    skip_special = bool(p.get("skip_special_tokens", True))
     S.stop.clear()
-    g = build_gen_kwargs(p, tok)
+    g, procs = build_gen_kwargs(p, tok)
+    g["max_new_tokens"] = max_new
+    g["logits_processor"] = procs
 
     if g["num_beams"] > 1:   # beam search can't stream
         with torch.no_grad():
             out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
                                  stopping_criteria=StoppingCriteriaList([StopOnFlag()]), **g)
-        text = tok.decode(out[0, ids.shape[1]:], skip_special_tokens=True)
+        text = tok.decode(out[0, ids.shape[1]:], skip_special_tokens=skip_special)
         for s in stops:
             if s in text:
                 text = text[:text.index(s)]
         yield text, out.shape[1] - ids.shape[1], seed
         return
 
-    streamer = TextIteratorStreamer(tok, skip_prompt=True, skip_special_tokens=True)
+    streamer = TextIteratorStreamer(tok, skip_prompt=True, skip_special_tokens=skip_special)
     err = []
     crit = StopOnFlag()
     plen = ids.shape[1]
