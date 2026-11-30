@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Text Notepad</title>
+<style>
+:root{
+  --bg:#0b0f19; --panel:#111827; --panel2:#1f2937; --border:#374151; --text:#e5e7eb; --muted:#9ca3af;
+  --accent:#f97316; --accent2:#ea580c; --ok:#22c55e; --err:#ef4444; --gen:#fcd9b6;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid var(--border);background:var(--panel)}
+header h1{font-size:15px;margin:0;font-weight:600}
+header .st{margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--err);margin-right:6px;vertical-align:middle}
+.dot.on{background:var(--ok)}
+main{display:flex;height:calc(100% - 41px)}
+#left{flex:1;display:flex;flex-direction:column;padding:12px;gap:8px;min-width:0}
+#pad{flex:1;width:100%;resize:none;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;
+  padding:12px;font:14px/1.55 ui-monospace,Consolas,Menlo,monospace;outline:none}
+#pad:focus{border-color:var(--accent)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 14px;cursor:pointer;font:inherit}
+button:hover{border-color:var(--muted)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#111;font-weight:600}
+button.primary:hover{background:var(--accent2)}
+button:disabled{opacity:.45;cursor:default}
+.info{color:var(--muted);font-size:12px;margin-left:auto}
+#right{width:370px;border-left:1px solid var(--border);background:var(--panel);overflow-y:auto;padding:12px}
+.tabs{display:flex;gap:4px;margin-bottom:10px}
+.tabs button{flex:1;padding:6px}
+.tabs button.act{border-color:var(--accent);color:var(--accent)}
+.tab{display:none}.tab.act{display:block}
+fieldset{border:1px solid var(--border);border-radius:8px;margin:0 0 10px;padding:8px 10px}
+legend{color:var(--muted);font-size:12px;padding:0 4px}
+.p{display:grid;grid-template-columns:1fr 70px;gap:2px 8px;align-items:center;margin:6px 0}
+.p label{font-size:12.5px}
+.p input[type=range]{grid-column:1/3;width:100%;accent-color:var(--accent)}
+.p input[type=number]{width:70px}
+input[type=number],input[type=text],select,textarea.small{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:4px 6px;font:inherit;font-size:12.5px}
+select,input[type=text]{width:100%}
+.chk{display:flex;align-items:center;gap:6px;font-size:12.5px;margin:5px 0}
+.chk input{accent-color:var(--accent)}
+.lora-list{max-height:160px;overflow:auto;border:1px solid var(--border);border-radius:5px;padding:4px 6px;background:var(--panel2)}
+.lora-list:empty::after{content:"No LoRAs in ./loras";color:var(--muted);font-size:12px}
+#log{font-size:12px;color:var(--muted);white-space:pre-wrap;margin-top:8px;min-height:2em}
+.hint{font-size:11.5px;color:var(--muted)}
+@media (max-width:820px){
+  main{flex-direction:column;height:auto}
+  #left{height:70vh}
+  #right{width:100%;border-left:0;border-top:1px solid var(--border)}
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>Text Notepad</h1>
+  <span class="st" id="hdr"><span class="dot" id="dot"></span><span id="hdrtxt">No model loaded</span></span>
+</header>
+<main>
+  <section id="left">
+    <textarea id="pad" spellcheck="false" placeholder="Write a prompt and press Generate (Ctrl+Enter). Esc stops.">Common sense questions and answers
+
+Question: Why is the sky blue?
+Factual answer:</textarea>
+    <div class="row">
+      <button class="primary" id="genBtn">Generate</button>
+      <button id="stopBtn" disabled>Stop</button>
+      <button id="regenBtn">Regenerate</button>
+      <button id="undoBtn">Undo</button>
+      <span class="info" id="info"></span>
+    </div>
+  </section>
+
+  <aside id="right">
+    <div class="tabs">
+      <button data-t="params" class="act">Parameters</button>
+      <button data-t="model">Model</button>
+    </div>
+
+    <div class="tab act" id="t-params">
+      <fieldset>
+        <legend>Preset</legend>
+        <div class="row">
+          <select id="preset" style="flex:1"></select>
+          <button id="savePreset" title="Save current parameters as preset">Save</button>
+        </div>
+      </fieldset>
+      <fieldset id="sliders"><legend>Sampling</legend></fieldset>
+      <fieldset>
+        <legend>Other</legend>
+        <div id="sliders2"></div>
+        <div class="chk"><input type="checkbox" id="do_sample" checked><label for="do_sample">do_sample</label></div>
+        <div class="chk"><input type="checkbox" id="ban_eos"><label for="ban_eos">Ban the EOS token (forces long output)</label></div>
+        <div class="chk"><input type="checkbox" id="add_bos"><label for="add_bos">Add BOS token / special tokens</label></div>
+        <div class="chk"><input type="checkbox" id="early_stopping"><label for="early_stopping">early_stopping (beam search)</label></div>
+        <div style="margin-top:8px">
+          <label class="hint" for="stopping">Custom stopping strings (comma separated, \n allowed)</label>
+          <input type="text" id="stopping" placeholder='e.g. \nQuestion:, ###'>
+        </div>
+        <div class="p"><label for="seed">Seed (-1 = random)</label><input type="number" id="seed" value="-1"></div>
+      </fieldset>
+    </div>
+
+    <div class="tab" id="t-model">
+      <fieldset>
+        <legend>Model</legend>
+        <select id="modelSel"></select>
+        <input type="text" id="modelCustom" placeholder="…or HF repo id / local path" style="margin-top:6px">
+        <div class="row" style="margin-top:6px">
+          <select id="dtype" style="width:auto">
+            <option value="auto">dtype: auto</option><option>float32</option><option>float16</option><option>bfloat16</option>
+          </select>
+          <button class="primary" id="loadBtn">Load</button>
+          <button id="unloadBtn">Unload</button>
+          <button id="refreshBtn" title="Rescan folders">⟳</button>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>LoRA(s)</legend>
+        <div class="lora-list" id="loraList"></div>
+        <div class="row" style="margin-top:6px"><button id="applyLora">Apply LoRAs</button></div>
+        <div class="hint" style="margin-top:6px">PEFT adapter folders in ./loras. Several can be active at once.</div>
+      </fieldset>
+      <div id="log"></div>
+    </div>
+  </aside>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const SLIDERS = [
+  ["max_new_tokens", 1, 2048, 1, 200],
+  ["temperature", 0.01, 2, 0.01, 0.7],
+  ["top_p", 0, 1, 0.01, 0.9],
+  ["top_k", 0, 200, 1, 40],
+  ["typical_p", 0, 1, 0.01, 1],
+  ["repetition_penalty", 1, 2, 0.01, 1.15],
+];
+const SLIDERS2 = [
+  ["no_repeat_ngram_size", 0, 20, 1, 0],
+  ["min_length", 0, 1000, 1, 0],
+  ["num_beams", 1, 10, 1, 1],
+  ["length_penalty", -5, 5, 0.1, 1],
+  ["truncation_length", 64, 8192, 64, 2048],
+];
+function mkSlider(host, [k, mn, mx, st, v]) {
+  const d = document.createElement("div"); d.className = "p";
+  d.innerHTML = `<label for="${k}">${k}</label><input type="number" id="${k}" min="${mn}" max="${mx}" step="${st}" value="${v}">
+                 <input type="range" id="${k}_r" min="${mn}" max="${mx}" step="${st}" value="${v}" aria-label="${k}">`;
+  host.appendChild(d);
+  const n = d.querySelector("input[type=number]"), r = d.querySelector("input[type=range]");
+  r.oninput = () => n.value = r.value; n.oninput = () => r.value = n.value;
+}
+SLIDERS.forEach(s => mkSlider($("#sliders"), s));
+SLIDERS2.forEach(s => mkSlider($("#sliders2"), s));
+const NUM_KEYS = [...SLIDERS, ...SLIDERS2].map(s => s[0]);
+const BOOL_KEYS = ["do_sample", "ban_eos", "add_bos", "early_stopping"];
+
+function getParams() {
+  const p = {};
+  NUM_KEYS.forEach(k => p[k] = parseFloat($("#" + k).value));
+  BOOL_KEYS.forEach(k => p[k] = $("#" + k).checked);
+  p.seed = parseInt($("#seed").value || "-1");
+  p.stopping_strings = $("#stopping").value.split(",").map(s => s.trim()).filter(Boolean);
+  return p;
+}
+function setParams(p) {
+  for (const [k, v] of Object.entries(p)) {
+    if (NUM_KEYS.includes(k)) { $("#" + k).value = v; $("#" + k + "_r").value = v; }
+    else if (BOOL_KEYS.includes(k)) $("#" + k).checked = !!v;
+    else if (k === "seed") $("#seed").value = v;
+    else if (k === "stopping_strings") $("#stopping").value = v.join(", ");
+  }
+}
+
+// tabs
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tabs button, .tab").forEach(e => e.classList.remove("act"));
+  b.classList.add("act"); $("#t-" + b.dataset.t).classList.add("act");
+});
+
+const log = m => $("#log").textContent = m;
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const j = await r.json();
+  if (j.error) throw new Error(j.error);
+  return j;
+}
+
+async function refresh(keepPreset) {
+  const s = await api("/api/status");
+  $("#dot").classList.toggle("on", !!s.model);
+  $("#hdrtxt").textContent = s.model ? `${s.model}${s.loras.length ? " + " + s.loras.join(", ") : ""} · ${s.device}` : `No model loaded · ${s.device}`;
+  const ms = $("#modelSel"), cur = ms.value || s.model;
+  ms.innerHTML = s.models.map(m => `<option>${m}</option>`).join("");
+  if (cur && s.models.includes(cur)) ms.value = cur;
+  $("#loraList").innerHTML = s.lora_list.map(l =>
+    `<div class="chk"><input type="checkbox" id="lora_${l}" value="${l}" ${s.loras.includes(l) ? "checked" : ""}><label for="lora_${l}">${l}</label></div>`).join("");
+  if (!keepPreset) {
+    const ps = $("#preset"), pc = ps.value || "Default";
+    ps.innerHTML = s.presets.map(p => `<option>${p}</option>`).join("");
+    if (s.presets.includes(pc)) ps.value = pc;
+  }
+  return s;
+}
+const selectedLoras = () => [...document.querySelectorAll("#loraList input:checked")].map(e => e.value);
+
+async function busy(btn, fn) {
+  const t = btn.textContent; btn.disabled = true; btn.textContent = "…";
+  try { await fn(); } catch (e) { log("Error: " + e.message); } finally { btn.disabled = false; btn.textContent = t; }
+}
+$("#loadBtn").onclick = () => busy($("#loadBtn"), async () => {
+  const model = $("#modelCustom").value.trim() || $("#modelSel").value;
+  log("Loading " + model + " …");
+  const r = await api("/api/load", {model, dtype: $("#dtype").value, loras: selectedLoras()});
+  log(r.msg); await refresh(true); countTokens();
+});
+$("#unloadBtn").onclick = () => busy($("#unloadBtn"), async () => { log((await api("/api/unload", {})).msg); await refresh(true); });
+$("#applyLora").onclick = () => busy($("#applyLora"), async () => { log((await api("/api/loras", {loras: selectedLoras()})).msg); await refresh(true); });
+$("#refreshBtn").onclick = () => refresh(true);
+$("#preset").onchange = async () => setParams(await api("/api/preset/" + encodeURIComponent($("#preset").value)));
+$("#savePreset").onclick = async () => {
+  const name = prompt("Preset name:", $("#preset").value); if (!name) return;
+  const p = getParams(); delete p.seed; delete p.stopping_strings;
+  await api("/api/preset/save", {name, params: p}); await refresh(true);
+  const ps = $("#preset"); if (![...ps.options].some(o => o.value === name)) ps.add(new Option(name)); ps.value = name;
+};
+
+// ---------- notepad
+const pad = $("#pad");
+let history = [], generating = false, baseText = null;
+let tokTimer;
+function countTokens() {
+  clearTimeout(tokTimer);
+  tokTimer = setTimeout(async () => {
+    try { const r = await api("/api/tokens", {text: pad.value}); $("#info").dataset.tok = r.tokens; showInfo(); } catch {}
+  }, 300);
+}
+function showInfo(extra) {
+  if (extra !== undefined) $("#info").dataset.extra = extra;
+  const t = $("#info").dataset.tok, e = $("#info").dataset.extra || "";
+  $("#info").textContent = [t ? t + " tokens" : "", e].filter(Boolean).join(" · ");
+}
+pad.addEventListener("input", countTokens);
+
+async function generate(fromText) {
+  if (generating) return;
+  generating = true; $("#genBtn").disabled = $("#regenBtn").disabled = true; $("#stopBtn").disabled = false;
+  history.push(pad.value); if (history.length > 50) history.shift();
+  baseText = fromText ?? pad.value;
+  pad.value = baseText;
+  showInfo("generating…");
+  try {
+    const r = await fetch("/api/generate", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({prompt: baseText, params: getParams()})});
+    if (!r.ok) throw new Error((await r.json()).error || r.statusText);
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const {value, done} = await rd.read(); if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1); if (!line) continue;
+        const m = JSON.parse(line);
+        if (m.t) {
+          const atEnd = pad.scrollTop + pad.clientHeight >= pad.scrollHeight - 30;
+          pad.value += m.t; if (atEnd) pad.scrollTop = pad.scrollHeight;
+        }
+        if (m.error) throw new Error(m.error);
+        if (m.done) showInfo(`${m.tokens} new tokens · ${m.seconds}s · ${m.tps} tok/s · seed ${m.seed}`);
+      }
+    }
+  } catch (e) { showInfo("Error: " + e.message); }
+  generating = false; $("#genBtn").disabled = $("#regenBtn").disabled = false; $("#stopBtn").disabled = true;
+  countTokens();
+}
+$("#genBtn").onclick = () => generate();
+$("#stopBtn").onclick = () => api("/api/stop", {});
+$("#regenBtn").onclick = () => { if (baseText !== null) generate(baseText); };
+$("#undoBtn").onclick = () => { if (history.length && !generating) { pad.value = history.pop(); countTokens(); } };
+document.addEventListener("keydown", e => {
+  if (e.ctrlKey && e.key === "Enter") { e.preventDefault(); generate(); }
+  if (e.key === "Escape" && generating) api("/api/stop", {});
+});
+
+// persist pad + params per browser
+try {
+  const saved = JSON.parse(localStorage.getItem("notepad") || "null");
+  if (saved) { pad.value = saved.text; setParams(saved.params); }
+} catch {}
+setInterval(() => { try { localStorage.setItem("notepad", JSON.stringify({text: pad.value, params: getParams()})); } catch {} }, 2000);
+
+refresh().then(s => { if (s.model) { $("#modelSel").value = s.model; countTokens(); } }).catch(e => log("Server error: " + e.message));
+</script>
+</body>
+</html>

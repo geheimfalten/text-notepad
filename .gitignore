@@ -1,0 +1,8 @@
+﻿__pycache__/
+models/*
+!models/.gitkeep
+loras/*
+!loras/.gitkeep
+.claude/
+*.log
+*.err
